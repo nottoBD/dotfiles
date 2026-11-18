@@ -1,0 +1,34 @@
+#!/bin/sh
+# ~/.local/bin/cryptomator-start
+#
+# Start Cryptomator only once the Secret Service default collection is on the
+# session bus and unlocked. Cryptomator's startup auto-unlock reads each saved
+# vault password from that collection exactly once. If that read fails, it
+# falls back to the password prompt and doesn't retry.
+#
+# dbus-send --dest=org.freedesktop.secrets also starts the keyring's secrets
+# component through D-Bus activation if it isn't running yet. Reading the
+# Locked property never opens an unlock prompt.
+#
+# Gives up after 30 s and starts Cryptomator anyway, which is the same
+# behaviour as before.
+
+i=0
+while [ "$i" -lt 60 ]; do
+    if dbus-send --session --print-reply=literal --reply-timeout=2000 \
+            --dest=org.freedesktop.secrets \
+            /org/freedesktop/secrets/aliases/default \
+            org.freedesktop.DBus.Properties.Get \
+            string:org.freedesktop.Secret.Collection string:Locked 2>/dev/null \
+        | grep -q 'boolean false'
+    then
+        break
+    fi
+    sleep 0.5
+    i=$((i + 1))
+done
+
+[ "$i" -ge 60 ] && echo "cryptomator-start: keyring not ready after 30 s, starting anyway" >&2
+
+# exec keeps the PID, so spawnOnOnce/manageSpawn still matches the window.
+exec cryptomator "$@"

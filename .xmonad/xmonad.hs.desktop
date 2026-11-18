@@ -153,8 +153,7 @@ myStartupHook = do
     -- First, before the 2 s pause: the synthesis vault auto-unlocks when
     -- Cryptomator starts (vault option + password in the keyring), and the
     -- Study slot's PDF needs it. JVM start + key derivation take a few seconds.
-    spawnOnOnce (myWorkspaces !! 6) "cryptomator"                 -- Cryptomator → workspace 7
-
+    spawnOnOnce (myWorkspaces !! 6) "$HOME/.local/bin/cryptomator-start" -- Cryptomator → workspace 7
     -- Kill any previous instances
     safeSpawn "killall" ["conky"]
     safeSpawn "killall" ["blueman-applet"]
@@ -594,6 +593,7 @@ myManageHook = composeAll
   , isQemuVM --> doF (W.greedyView (myWorkspaces !! 5) . W.shift (myWorkspaces !! 5))
   , isSteamGame                       --> doFloat   -- workspace placement: see manageHook in main
   , className =? "pavucontrol"        --> doCenterFloat
+  , className =? "xdg-desktop-portal-gtk"        --> doCenterFloat
   , (className =? "Yad" <&&> fmap ("Cheatsheet" `isInfixOf`) title) --> doRectFloat (W.RationalRect 0.798 0.25 0.2 0.45)
   , className =? "Yad"                --> doCenterFloat 
   , resource =? "crx_nngceckbapebfimnlniiiahkandclblb"   --> doFloat
