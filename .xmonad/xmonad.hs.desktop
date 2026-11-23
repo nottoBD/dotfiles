@@ -594,6 +594,7 @@ myManageHook = composeAll
   , isSteamGame                       --> doFloat   -- workspace placement: see manageHook in main
   , className =? "pavucontrol"        --> doCenterFloat
   , className =? "xdg-desktop-portal-gtk"        --> doCenterFloat
+  , className =? "feh"        --> doCenterFloat
   , (className =? "Yad" <&&> fmap ("Cheatsheet" `isInfixOf`) title) --> doRectFloat (W.RationalRect 0.798 0.25 0.2 0.45)
   , className =? "Yad"                --> doCenterFloat 
   , resource =? "crx_nngceckbapebfimnlniiiahkandclblb"   --> doFloat
