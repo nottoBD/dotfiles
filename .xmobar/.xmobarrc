@@ -59,7 +59,7 @@ Config { font            = "Monocraft Semibold 11"
                     , Run Com "echo" ["<fn=4>\xf026</fn>"] "volumemuteicon" 3600
 
                         -- BRIGHTNESS
-                    , Run Com "bash" ["-c", "/home/devid/.local/bin/get-brightness"] "brightness" 5
+                    , Run Com "/home/devid/.local/bin/bl" ["get"] "brightness" 5
                     , Run Com "echo" ["<fn=4>\xf185</fn>"] "sun" 3600
 
                         -- TRAYER

@@ -1,0 +1,41 @@
+#!/bin/sh
+# bl - backlight + software dimming, one device, explicit state
+# usage: bl up | down | get
+DEV=amdgpu_bl1
+OUT=eDP-1
+SW_STEP=10                              # gamma dim step (%)
+SW_MIN=30                               # never gamma-dim below this (%)
+STATE=${XDG_RUNTIME_DIR:-/tmp}/bl-sw    # 100 = no software dimming
+
+sys=/sys/class/backlight/$DEV
+raw=$(cat "$sys/brightness")
+max=$(cat "$sys/max_brightness")
+sw=$(cat "$STATE" 2>/dev/null); : "${sw:=100}"
+
+set_sw() {
+    echo "$1" > "$STATE"
+    xrandr --output "$OUT" --brightness "$(printf '%d.%02d' $(($1 / 100)) $(($1 % 100)))"
+}
+
+case $1 in
+up)     # undo software dimming first, then raise the backlight
+    if [ "$sw" -lt 100 ]; then
+        n=$((sw + SW_STEP)); [ "$n" -gt 100 ] && n=100
+        set_sw "$n"
+    else
+        brightnessctl -q -d "$DEV" set +1%
+    fi ;;
+down)   # lower the backlight to raw 0 first, then dim in software
+    if [ "$raw" -gt 0 ]; then
+        brightnessctl -q -d "$DEV" set 1%-      # clamps at 0
+    else
+        n=$((sw - SW_STEP)); [ "$n" -lt "$SW_MIN" ] && n=$SW_MIN
+        set_sw "$n"
+    fi ;;
+get)
+    pct=$(( (200 * raw / max + 1) / 2 ))       # rounded, not floored
+    [ "$raw" -gt 0 ] && [ "$pct" -eq 0 ] && pct=1
+    if [ "$sw" -lt 100 ]; then echo " $pct ($sw%)"; else echo " $pct"; fi ;;
+*)
+    echo "usage: bl up|down|get" >&2; exit 2 ;;
+esac
