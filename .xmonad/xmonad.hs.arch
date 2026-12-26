@@ -16,7 +16,6 @@ import Control.Monad (guard, when, unless)
 import XMonad.Actions.CycleWS (Direction1D(..), WSType(..), findWorkspace, nextScreen, prevScreen)
 import XMonad.Actions.GridSelect
 import XMonad.Actions.MouseResize
-import XMonad.Actions.Promote
 import XMonad.Actions.RotSlaves (rotSlavesDown, rotAllDown)
 import XMonad.Actions.WindowGo (runOrRaise)
 import XMonad.Actions.WithAll (sinkAll, killAll)
@@ -175,7 +174,7 @@ myStartupHook = do
     spawnOnce "x-settings"
     spawnOnce "$HOME/.local/bin/phinger-time-daemon"
     spawnOnce "/usr/local/bin/vpn-wifi tray"
-
+    
     --spawnOnOnce (myWorkspaces !! 0) "emacs"                    -- Doom Emacs → workspace 1
     zenBootStart                                                  -- Zen: Social → 2, Cyber → 3, Study → 5 (see "Zen startup windows")
     spawnOnOnce (myWorkspaces !! 2) (myTerminal ++ " --class term3 -e fish")
@@ -1228,6 +1227,36 @@ killAllPinAware = do
     killAll
 
 
+--------------------------------------------------------------------------------
+-- M-<Backspace>: promote among the tiled windows only
+--
+-- XMonad.Actions.Promote works on the raw stack, where floats sit too, and a
+-- new float is inserted above the focused window, so often first. Stack
+-- [float, a, b] with a focused became [a, float, b]: the tiled order is still
+-- a, b, so nothing moved. Here floats keep their place in the stack (and their
+-- stacking order) and only the tiled windows trade places:
+--  * focus not in the master: the window becomes master;
+--  * focus in the master: swap with the next tiled window, focus stays in the
+--    master pane (as promote does).
+-- With a float focused it does nothing.
+--------------------------------------------------------------------------------
+promoteTiled :: WindowSet -> WindowSet
+promoteTiled ss = W.modify' go ss
+  where
+    tiled w = w `M.notMember` W.floating ss
+    go s | not (tiled (W.focus s)) = s
+         | otherwise = case filter tiled (W.integrate s) of
+             m : n : ws | m == W.focus s -> rebuild n (n : m : ws)
+             ts                          -> rebuild (W.focus s) (W.focus s : filter (/= W.focus s) ts)
+      where
+        rebuild foc order = let (up, down) = break (== foc) (fill (W.integrate s) order)
+                            in  W.Stack foc (reverse up) (drop 1 down)
+    -- put the tiled windows, in their new order, into the tiled slots
+    fill (w : ws) ts | not (tiled w) = w : fill ws ts
+    fill (_ : ws) (t : ts)           = t : fill ws ts
+    fill _ _                         = []
+
+
 myKeys :: XConfig l0 -> [((KeyMask, KeySym), NamedAction)]
 myKeys c =
   --(subtitle "Custom Keys":) $ mkNamedKeymap c $
@@ -1287,7 +1316,7 @@ myKeys c =
   , ("M-S-j", addName "Swap focused window with next window"   $ windows W.swapDown)
   , ("M-S-k", addName "Swap focused window with prev window"   $ windows W.swapUp)
   , ("M-S-m", addName "Swap focused window with master window" $ windows W.swapMaster)
-  , ("M-<Backspace>", addName "Move focused window to master"  $ promote)
+  , ("M-<Backspace>", addName "Promote focused tiled window (floats ignored)" $ windows promoteTiled)
   , ("M-S-,", addName "Rotate all windows except master"       $ rotSlavesDown)
   , ("M-S-.", addName "Rotate all windows current stack"       $ rotAllDown)]
 
