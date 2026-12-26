@@ -11,6 +11,7 @@
 .root/** filter=git-crypt diff=git-crypt
 .zen/** filter=git-crypt diff=git-crypt
 .dinit/** filter=git-crypt diff=git-crypt
+.vpn/secrets/** filter=git-crypt diff=git-crypt
 
 # .pem
 *.pem filter=git-crypt diff=git-crypt
