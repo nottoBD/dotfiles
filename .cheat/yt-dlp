@@ -1,3 +1,17 @@
+# mkv best audio/video with metadata
+yt-dlp \
+  -f "bv*+ba/b" \
+  --merge-output-format mkv \
+  --embed-metadata --embed-chapters --embed-thumbnail --embed-info-json \
+  --write-info-json --write-description --write-thumbnail --convert-thumbnails jpg \
+  --write-comments \
+  --write-subs --write-auto-subs --sub-langs "en.*,fr.*" --embed-subs \
+  --xattrs \
+  -o "%(uploader)s/%(upload_date>%Y-%m-%d)s - %(title)s [%(id)s].%(ext)s" \
+  "https://youtu.be/Dyv29Hp6ePo"
+
+
+
 # requires deno for sig extraction
 # requires cookie 
 

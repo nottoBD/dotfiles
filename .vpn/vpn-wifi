@@ -1,0 +1,924 @@
+#!/usr/bin/python3 -I
+"""vpn-wifi: automatic, fail-closed WireGuard on selected Wi-Fi networks.
+
+  vpn-wifi info            everything about the connected Wi-Fi network
+  vpn-wifi status          health checks and what to do about failures
+  vpn-wifi up | down       start / stop the tunnel (the kill switch stays on)
+  vpn-wifi portal          open a short unprotected window for a captive portal
+  vpn-wifi log             recent events
+  vpn-wifi tray            tray icon
+
+Root only (called by NetworkManager, install.sh, or through sudo):
+  vpn-wifi sync            re-apply kill switch and tunnel to the current network
+  vpn-wifi pause [SECS]    vpn-wifi resume
+  vpn-wifi profile CONF    build the NetworkManager profile from a WireGuard file
+  vpn-wifi clear           remove the kill switch
+"""
+import configparser, errno, fcntl, ipaddress, json, os, random, shutil
+import socket, struct, subprocess, sys, syslog, time
+
+os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+os.environ["LC_ALL"] = "C.UTF-8"
+
+SELF = "/usr/local/bin/vpn-wifi"
+ETC, RUN = "/etc/vpn-wifi", "/run/vpn-wifi"
+NETWORKS = f"{ETC}/networks"
+PUBLIC = f"{ETC}/public.json"          # no secrets, world-readable
+PROFILE = "/etc/NetworkManager/system-connections/vpn-wifi.nmconnection"
+UUID = "6f0c1d52-7a0e-4c39-9f6b-3d1b8f7c2a11"
+IFACE = "pvpn0"
+TABLE = "vpn_wifi"
+PORTS = [51820, 443, 88, 1224, 500, 4500]
+PORTAL_SECS = 300
+
+
+# ---------------------------------------------------------------- helpers
+
+def run(*cmd, stdin=None, check=False):
+    try:
+        p = subprocess.run(cmd, input=stdin, text=True, capture_output=True, timeout=40)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        p = subprocess.CompletedProcess(cmd, 127, "", str(e))
+    if check and p.returncode:
+        raise RuntimeError(f"{cmd[0]}: {p.stderr.strip() or p.returncode}")
+    return p
+
+
+def nm(*args):
+    return run("nmcli", "-e", "no", *args).stdout.rstrip("\n")
+
+
+def read(path, default=""):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def write(path, text, mode=0o644):
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    os.fchmod(fd, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def log(msg):
+    syslog.openlog("vpn-wifi")
+    syslog.syslog(msg)
+    path = f"{RUN}/log"
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > 65536:
+            write(path, read(path)[-16384:])
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%F %T ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def spawn(*args):
+    """Detach from NetworkManager's dispatcher, which waits for its children's pipes."""
+    subprocess.Popen([SELF, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def need_root():
+    if os.geteuid():
+        sys.exit("vpn-wifi: this needs root (use sudo)")
+
+
+def public():
+    try:
+        return json.loads(read(PUBLIC, "{}"))
+    except ValueError:
+        return {}
+
+
+# ---------------------------------------------------------------- network state
+
+def networks():
+    return {l for l in read(NETWORKS).splitlines() if l.strip() and not l.startswith("#")}
+
+
+def ssid_of(uuid):
+    return nm("-g", "802-11-wireless.ssid", "con", "show", "uuid", uuid) if uuid else ""
+
+
+def protected(uuid):
+    s = ssid_of(uuid)
+    return bool(s) and s in networks()
+
+
+def con_on(iface):
+    u = nm("-g", "GENERAL.CON-UUID", "dev", "show", iface)
+    return "" if u == "--" else u
+
+
+def wifi_devices():
+    out = []
+    for line in nm("-g", "DEVICE,TYPE,STATE", "dev").splitlines():
+        dev, kind, state = (line.split(":", 2) + ["", ""])[:3]
+        if kind == "wifi":
+            out.append((dev, state))
+    return out
+
+
+def is_wifi(iface):
+    return nm("-g", "GENERAL.TYPE", "dev", "show", iface) == "wifi"
+
+
+def vpn_state():
+    """'' (down), 'activating' or 'activated'"""
+    return nm("-g", "GENERAL.STATE", "con", "show", "uuid", UUID)
+
+
+def paused_until():
+    try:
+        t = float(read(f"{RUN}/paused", "0"))
+    except ValueError:
+        t = 0
+    return t if t > time.time() else 0
+
+
+# ---------------------------------------------------------------- kill switch
+
+def nft(script):
+    return run("nft", "-f", "-", stdin=script, check=True)
+
+
+def ensure_table():
+    if run("nft", "list", "set", "inet", TABLE, "locked").returncode == 0:
+        return
+    server = public().get("server", "192.0.2.1")
+    ports = ", ".join(map(str, PORTS))
+    nft(f"""
+table inet {TABLE}
+delete table inet {TABLE}
+table inet {TABLE} {{
+    set locked {{ type ifname; }}
+    set paused {{ type ifname; flags timeout; }}
+    chain guard {{
+        oifname @paused accept
+        udp sport 68 udp dport 67 accept
+        udp sport 546 udp dport 547 accept
+        icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld2-listener-report }} accept
+        ip daddr {server} udp dport {{ {ports} }} accept
+        meta l4proto tcp reject with tcp reset
+        reject with icmpx admin-prohibited
+    }}
+    chain output {{
+        type filter hook output priority 0; policy accept;
+        oifname @locked jump guard
+    }}
+    chain forward {{
+        type filter hook forward priority 0; policy accept;
+        oifname @locked jump guard
+    }}
+}}
+""")
+
+
+def lock(iface):
+    ensure_table()
+    nft(f'add element inet {TABLE} locked {{ "{iface}" }}')
+
+
+def unlock(iface):
+    ensure_table()
+    # add first: deleting a missing element is an error
+    nft(f'add element inet {TABLE} locked {{ "{iface}" }}\n'
+        f'delete element inet {TABLE} locked {{ "{iface}" }}')
+
+
+def unpause():
+    try:
+        os.unlink(f"{RUN}/paused")
+    except OSError:
+        pass
+    if run("nft", "list", "set", "inet", TABLE, "paused").returncode == 0:
+        nft(f"flush set inet {TABLE} paused")
+
+
+# ---------------------------------------------------------------- live probes (no root needed)
+
+def lock_probe(iface):
+    """Try to send one datagram straight out of the Wi-Fi card, to a reserved address.
+    'closed' = the kernel refused it, 'open' = it left, 'unknown' = could not test."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode() + b"\0")
+        s.sendto(b"\0", ("192.0.2.1", 9))
+        return "open"
+    except OSError as e:
+        return "closed" if e.errno in (errno.EPERM, errno.EACCES) else "unknown"
+    finally:
+        s.close()
+
+
+def tunnel_probe(timeout=2.0):
+    """One DNS query to the VPN's resolver, bound to the tunnel so it cannot leak."""
+    dns = public().get("dns", "10.2.0.1")
+    qid = random.randrange(65536)
+    q = struct.pack(">6H", qid, 0x100, 1, 0, 0, 0) + b"\6proton\2me\0" + struct.pack(">2H", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, IFACE.encode() + b"\0")
+        s.connect((dns, 53))
+        t = time.monotonic()
+        s.send(q)
+        r = s.recv(1024)
+        if len(r) >= 12 and r[:2] == q[:2] and not r[3] & 15:
+            return round((time.monotonic() - t) * 1000)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return None
+
+
+def counter(name):
+    try:
+        return int(read(f"/sys/class/net/{IFACE}/statistics/{name}", "0"))
+    except ValueError:
+        return 0
+
+
+# ---------------------------------------------------------------- root actions
+
+def pin(iface):
+    """Send the tunnel over this Wi-Fi even if a wired link or USB tether has the better default route."""
+    server = public().get("server")
+    gw = os.environ.get("IP4_GATEWAY") or nm("-g", "IP4.GATEWAY", "dev", "show", iface)
+    if server and gw and gw != "--":
+        r = run("ip", "route", "replace", f"{server}/32", "via", gw, "dev", iface)
+        if r.returncode:
+            log(f"could not tie the tunnel to {iface}: {r.stderr.strip()}")
+
+
+def vpn_up():
+    run("nmcli", "--wait", "0", "con", "up", "uuid", UUID)
+
+
+def vpn_down():
+    if vpn_state():
+        run("nmcli", "--wait", "10", "con", "down", "uuid", UUID)
+
+
+def settle():
+    """After the tunnel comes up: find a server port this network lets through."""
+    need_root()
+    os.makedirs(RUN, exist_ok=True)
+    me = str(os.getpid())
+    write(f"{RUN}/settle.pid", me)
+    alive = lambda: read(f"{RUN}/settle.pid") == me and vpn_state()    # a newer attempt takes over
+    cfg = public()
+    try:
+        good = int(read(f"{RUN}/port", str(cfg["port"])))
+    except ValueError:
+        good = cfg["port"]
+    order = [good] + [p for p in [cfg["port"], *PORTS] if p != good]
+    order = list(dict.fromkeys(order))
+    first = True
+    while alive():
+        for port in order:
+            if not alive():
+                break
+            run("wg", "set", IFACE, "peer", cfg["peer"], "endpoint", f"{cfg['server']}:{port}")
+            if first:
+                write(f"{RUN}/phase", f"trying {port}")
+            end = time.monotonic() + 8
+            while time.monotonic() < end and alive():
+                if tunnel_probe(1.0) is not None:
+                    write(f"{RUN}/port", str(port))
+                    write(f"{RUN}/phase", f"ok {port}")
+                    log(f"tunnel answers on UDP {port}")
+                    return
+                time.sleep(0.3)
+        if first and alive():
+            log("no answer from the VPN server on any port: " + ", ".join(map(str, order)))
+            write(f"{RUN}/phase", "failed")
+            first = False
+        for _ in range(15):
+            if alive():
+                time.sleep(1)
+    if read(f"{RUN}/settle.pid") == me:
+        write(f"{RUN}/phase", "")
+
+
+def guard_iface(iface, uuid):
+    """Lock or unlock one card for the connection it carries. Returns True if protected."""
+    if not protected(uuid):
+        unlock(iface)
+        return False
+    try:
+        lock(iface)
+    except RuntimeError as e:
+        log(f"KILL SWITCH FAILED on {iface}, disconnecting: {e}")
+        run("nmcli", "--wait", "0", "dev", "disconnect", iface)
+        raise
+    return True
+
+
+def dispatch(iface, action):
+    need_root()
+    uuid = os.environ.get("CONNECTION_UUID", "")
+    if uuid == UUID:
+        if action == "up":
+            spawn("settle")
+        return
+    if action not in ("pre-up", "up", "down") or not iface or not is_wifi(iface):
+        return
+    if action == "down":
+        unpause()
+        if not con_on(iface):
+            lock(iface)            # stays shut until the next network is identified
+        if protected(uuid):
+            log(f"left {ssid_of(uuid)!r}, stopping tunnel")
+            vpn_down()
+        return
+    if guard_iface(iface, uuid) and action == "up":
+        log(f"joined {ssid_of(uuid)!r} on {iface}: kill switch on, starting tunnel")
+        pin(iface)
+        if vpn_state() == "activated":
+            spawn("settle")
+        else:
+            vpn_up()
+
+
+def sync():
+    need_root()
+    wanted = False
+    run("nft", "delete", "table", "inet", TABLE)      # pick up a changed server address
+    unpause()
+    for dev, state in wifi_devices():
+        uuid = con_on(dev)
+        if uuid and guard_iface(dev, uuid):
+            pin(dev)
+            wanted = True
+    if wanted:
+        vpn_down()
+        vpn_up()
+        print("Protected network: kill switch on, tunnel starting.")
+    else:
+        print("Not on a protected network: nothing to do right now.")
+
+
+def pause(secs=PORTAL_SECS):
+    need_root()
+    secs = max(10, min(int(secs), 900))
+    devs = [d for d, _ in wifi_devices() if protected(con_on(d))]
+    if not devs:
+        sys.exit("Not on a protected network.")
+    vpn_down()
+    ensure_table()
+    until = time.time() + secs
+    for d in devs:                 # the kernel expires this by itself, even if we die
+        nft(f'add element inet {TABLE} paused {{ "{d}" timeout {secs}s }}')
+    os.makedirs(RUN, exist_ok=True)
+    write(f"{RUN}/paused", str(until))
+    log(f"kill switch paused for {secs}s")
+    spawn("expire", str(until))
+
+
+def expire(until):
+    need_root()
+    time.sleep(max(0, float(until) - time.time()))
+    if read(f"{RUN}/paused") == until:
+        resume()
+
+
+def resume():
+    need_root()
+    unpause()
+    log("kill switch closed again, starting tunnel")
+    vpn_up()
+
+
+def profile(conf):
+    """WireGuard .conf -> NetworkManager keyfile. Fixed UUID, so it is the same on every machine."""
+    need_root()
+    cp = configparser.ConfigParser(strict=False, interpolation=None)
+    cp.read_string(open(conf, encoding="utf-8").read())
+    i, p = cp["Interface"], cp["Peer"]
+    host, _, port = p["Endpoint"].strip().rpartition(":")
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        sys.exit(f"Endpoint must be an IPv4 address, got {host!r}: the kill switch blocks DNS lookups.")
+    split = lambda s: [x.strip() for x in s.split(",") if x.strip()]
+    if "0.0.0.0/0" not in split(p["AllowedIPs"]):
+        sys.exit("AllowedIPs lacks 0.0.0.0/0: this is not a full tunnel.")
+    fam = {4: {"addr": [], "dns": []}, 6: {"addr": [], "dns": []}}
+    for a in split(i["Address"]):
+        fam[ipaddress.ip_interface(a).version]["addr"].append(str(ipaddress.ip_interface(a)))
+    for d in split(i.get("DNS", "10.2.0.1")):
+        fam[ipaddress.ip_address(d).version]["dns"].append(d)
+    if not fam[4]["dns"]:
+        sys.exit("The file has no IPv4 DNS server.")
+    out = [f"[connection]\nid=vpn-wifi\nuuid={UUID}\ntype=wireguard\ninterface-name={IFACE}\nautoconnect=false\n",
+           f"[wireguard]\nprivate-key={i['PrivateKey'].strip()}\n",
+           f"[wireguard-peer.{p['PublicKey'].strip()}]\nendpoint={host}:{port}\n"
+           + (f"preshared-key={p['PresharedKey'].strip()}\npreshared-key-flags=0\n" if "PresharedKey" in p else "")
+           + "allowed-ips=" + "".join(a + ";" for a in split(p["AllowedIPs"]))
+           + "\npersistent-keepalive=25\n"]
+    for v in (4, 6):
+        a, d = fam[v]["addr"], fam[v]["dns"]
+        s = f"[ipv{v}]\n"
+        if a:
+            s += "method=manual\n" + "".join(f"address{n}={x}\n" for n, x in enumerate(a, 1))
+            if d:
+                # negative priority: NetworkManager drops the Wi-Fi's own DNS servers
+                s += "dns=" + "".join(x + ";" for x in d) + "\ndns-priority=-100\ndns-search=~;\n"
+        else:
+            s += "method=disabled\n"
+        out.append(s)
+    os.makedirs(ETC, exist_ok=True)
+    write(PROFILE, "\n".join(out), 0o600)
+    name = next((l.strip("# \n") for l in open(conf, encoding="utf-8").read().split("[Peer]")[-1].splitlines()
+                 if l.startswith("#")), host)
+    write(PUBLIC, json.dumps({"server": host, "port": int(port), "peer": p["PublicKey"].strip(),
+                              "dns": fam[4]["dns"][0], "name": name}, indent=1) + "\n")
+    run("nmcli", "con", "load", PROFILE, check=True)
+    print(f"Profile ready: {name} ({host}:{port})")
+
+
+# ---------------------------------------------------------------- status
+
+def dns_ok():
+    ns = [l.split()[1] for l in read("/etc/resolv.conf").splitlines()
+          if l.startswith("nameserver") and len(l.split()) > 1]
+    want = public().get("dns")
+    return (bool(ns) and (ns[0] == want or ns[0].startswith("127."))), ns
+
+
+def status():
+    """Returns {level, title, checks:[(name, ok, text)], steps:[(text, button, action)]}.
+    level: ok | busy | bad | idle.  ok: True / False / None (in progress or not applicable)."""
+    s = {"level": "idle", "title": "", "checks": [], "steps": [], "ssid": ""}
+    if not public():
+        s.update(level="bad", title="Not set up yet", steps=[("Run ./install.sh from ~/projects/dotfiles/.vpn", None, None)])
+        return s
+    dev = next((d for d, st in wifi_devices() if st.startswith("connected")), "")
+    joining = next((d for d, st in wifi_devices() if st.startswith("connecting")), "")
+    vst = vpn_state()
+    ms = tunnel_probe() if vst == "activated" else None
+    cfg = public()
+    if not dev:
+        s["title"] = "Joining Wi-Fi…" if joining else "No Wi-Fi connection"
+        s["checks"] = [("Wi-Fi", None, s["title"])]
+        if ms is not None:
+            s.update(level="ok", title=f"VPN on via {cfg['name']}")
+        return s
+    uuid = con_on(dev)
+    ssid = s["ssid"] = ssid_of(uuid)
+    prot = ssid in networks()
+    gate = lock_probe(dev)
+    s["checks"].append(("Wi-Fi", True, f"{ssid} on {dev}"))
+
+    if not prot:
+        if gate == "closed":
+            s.update(level="bad", title="Wi-Fi blocked by a leftover kill switch",
+                     steps=[("This network is not on the protected list but its traffic is blocked.", "Re-apply", "sync")])
+            s["checks"].append(("Kill switch", False, "On, should be off here"))
+        elif ms is not None:
+            s.update(level="ok", title=f"VPN on via {cfg['name']}")
+        else:
+            s["title"] = f"{ssid}: not a protected network"
+            s["checks"].append(("VPN", None, "Off here by design"))
+        return s
+
+    left = paused_until() - time.time()
+    if left > 0:
+        s.update(level="busy", title=f"Unprotected for login, {int(left)} s left",
+                 steps=[("Log in on the portal page, then close the window.", "Protect now", "resume")])
+        s["checks"] += [("Kill switch", False, "Paused for the login page"), ("Tunnel", None, "Off until you finish")]
+        return s
+
+    phase = read(f"{RUN}/phase").strip()
+    s["checks"].append(("Kill switch", {"closed": True, "open": False}.get(gate),
+                        {"closed": "On: only the VPN can use this Wi-Fi",
+                         "open": "MISSING: traffic can bypass the VPN",
+                         "unknown": "Could not be tested"}[gate]))
+    port = phase.split()[1] if phase.startswith("ok ") else cfg["port"]
+    rx = counter("rx_bytes")
+    if ms is not None:
+        s["checks"].append(("Tunnel", True, f"{cfg['name']}, UDP {port}, {ms} ms"))
+        good, ns = dns_ok()
+        s["checks"].append(("DNS", good, "Through the tunnel" if good else f"resolv.conf points to {', '.join(ns) or 'nothing'}"))
+    elif not vst:
+        s["checks"].append(("Tunnel", False, "Off"))
+    elif phase.startswith("trying"):
+        s["checks"].append(("Tunnel", None, f"Trying UDP {phase.split()[1]}…"))
+    else:
+        s["checks"].append(("Tunnel", False if phase == "failed" or rx else None,
+                            "No answer from the VPN server" if rx == 0 else "Was working, no answer now"))
+
+    if gate == "open":
+        s.update(level="bad", title="Kill switch missing", steps=[
+            ("Another firewall reload probably wiped it (for example nftables.service). Put it back:", "Re-apply", "sync")])
+    elif ms is not None and not s["checks"][-1][1]:
+        s.update(level="bad", title="Tunnel works, DNS does not use it", steps=[
+            ("Something else rewrote /etc/resolv.conf. Lookups to the Wi-Fi's DNS are blocked, so sites fail to load.", "Reconnect", "up"),
+            ("Still wrong: see who owns the file with  ls -l /etc/resolv.conf", None, None)])
+    elif ms is not None:
+        s.update(level="ok", title=f"Protected via {cfg['name']}")
+    elif not vst:
+        s.update(level="bad", title="VPN is off, Wi-Fi traffic is blocked", steps=[
+            ("Start the tunnel:", "Reconnect", "up"),
+            ("If it stops again straight away, read the log.", "Log", "log")])
+    elif phase == "failed" or rx:
+        s.update(level="bad", title="VPN server not answering, traffic is blocked", steps=[
+            ("The Wi-Fi may want a login page first.", "Open login page", "portal"),
+            ("Proton Free allows one device at a time. Disconnect your phone or other PC, then retry.", "Reconnect", "up"),
+            ("The network may block VPNs. All ports were tried: " + ", ".join(map(str, PORTS)) + ".", None, None),
+            ("The Proton file may have expired or its server may be gone. Download a new one, then run  ./install.sh FILE.conf", None, None)])
+    else:
+        s.update(level="busy", title="Connecting…")
+    return s
+
+
+MARK = {True: "✓", False: "✗", None: "·"}
+
+
+def report():
+    s = status()
+    lines = [f"[{s['level'].upper()}] {s['title']}"]
+    lines += [f"  {MARK[ok]} {name:<12} {text}" for name, ok, text in s["checks"]]
+    if s["steps"]:
+        lines.append("What to do:")
+        for n, (text, _, act) in enumerate(s["steps"], 1):
+            cmd = {"sync": "sudo vpn-wifi sync", "resume": "sudo vpn-wifi resume"}.get(act, act and f"vpn-wifi {act}")
+            lines.append(f"  {n}. {text}" + (f"  →  {cmd}" if cmd else ""))
+    return "\n".join(lines)
+
+
+def info():
+    devs = [(d, st) for d, st in wifi_devices() if st.startswith("connected")]
+    if not devs:
+        sys.exit("No Wi-Fi connected.")
+    dev = devs[0][0]
+    uuid = con_on(dev)
+    row = lambda k, v: print(f"  {k:<18} {v}")
+
+    print(f"Wi-Fi ({dev})")
+    ap, cur = {}, {}
+    for line in nm("-t", "-m", "multiline", "-f", "IN-USE,SSID,BSSID,CHAN,FREQ,RATE,SIGNAL,SECURITY,RSN-FLAGS",
+                   "dev", "wifi", "list", "ifname", dev, "--rescan", "no").splitlines():
+        k, _, v = line.partition(":")
+        if k == "IN-USE":
+            cur = {}
+            if v.strip() == "*":
+                ap = cur
+        cur[k] = v
+    row("SSID", ssid_of(uuid))
+    for k, label in (("BSSID", "Access point"), ("CHAN", "Channel"), ("FREQ", "Frequency"), ("RATE", "Rate"),
+                     ("SIGNAL", "Signal"), ("SECURITY", "Security"), ("RSN-FLAGS", "Ciphers")):
+        if ap.get(k):
+            row(label, ap[k] + ("%" if k == "SIGNAL" else ""))
+    row("Your MAC", read(f"/sys/class/net/{dev}/address").strip())
+    mac = nm("-g", "802-11-wireless.cloned-mac-address", "con", "show", "uuid", uuid)
+    row("MAC policy", mac or "default (set in NetworkManager.conf, else hardware MAC)")
+
+    print("\nIP configuration")
+    for line in nm("-t", "-f", "IP4,IP6", "dev", "show", dev).splitlines():
+        k, _, v = line.partition(":")
+        if v and v != "--":
+            row(k, v)
+
+    print("\nDHCP")
+    opts = {}
+    for line in nm("-t", "-f", "DHCP4", "dev", "show", dev).splitlines():
+        k, _, v = line.partition(":")[2].partition(" = ")
+        if k and not k.startswith("requested_"):
+            opts[k] = v
+    for k in ("dhcp_server_identifier", "dhcp_lease_time", "domain_name", "domain_name_servers", "routers"):
+        if k in opts:
+            row(k, opts[k])
+    pushed = {k: v for k, v in opts.items() if "classless_static_routes" in k}
+    row("option 121 routes", "; ".join(pushed.values()) if pushed else "none pushed")
+
+    print("\nNetworkManager profile")
+    row("Name / UUID", f"{nm('-g', 'connection.id', 'con', 'show', 'uuid', uuid)}  {uuid}")
+    row("Protected here", "yes" if ssid_of(uuid) in networks() else "no")
+    row("System DNS", ", ".join(dns_ok()[1]) or "none")
+    print()
+    print(report())
+
+
+# ---------------------------------------------------------------- terminal helpers
+
+def as_root(*args):
+    tool = "sudo" if shutil.which("sudo") else "doas"
+    return subprocess.call([tool, SELF, *args])
+
+
+def portal():
+    print(f"Pausing protection for at most {PORTAL_SECS // 60} minutes.\n"
+          "During this time the network can see your traffic, so only use the login page.\n")
+    if as_root("pause", str(PORTAL_SECS)):
+        input("Failed. Press Enter to close.")
+        return
+    subprocess.Popen(["xdg-open", "http://neverssl.com"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        input("Log in on the page that opened, then press Enter here to turn protection back on. ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+    as_root("resume")
+
+
+def term_sync():
+    as_root("sync")
+    input("Press Enter to close.")
+
+
+def term_resume():
+    as_root("resume")
+
+
+# ---------------------------------------------------------------- tray
+
+def tray():
+    import math, signal, threading
+    import cairo, gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/vpn-wifi-{os.getuid()}"
+    os.makedirs(rt, mode=0o700, exist_ok=True)
+    single = open(f"{rt}/vpn-wifi-tray.lock", "w")
+    try:
+        fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("vpn-wifi tray is already running")
+
+    GLib.set_prgname("vpn-wifi")
+    Gdk.set_program_class("Vpn-wifi")
+    COLOR = {"ok": "#98be65", "busy": "#ecbe7b", "bad": "#ff6c6b", "idle": "#7f8790"}
+    rgb = lambda h: [int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+
+    def shield(level, size):
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        c = cairo.Context(surf)
+        c.scale(size / 24, size / 24)
+        c.move_to(12, 1.5)
+        c.curve_to(15, 3.6, 18, 4.6, 21.5, 4.8)
+        c.curve_to(21.8, 12.5, 19.5, 19, 12, 22.7)
+        c.curve_to(4.5, 19, 2.2, 12.5, 2.5, 4.8)
+        c.curve_to(6, 4.6, 9, 3.6, 12, 1.5)
+        c.close_path()
+        c.set_source_rgb(*rgb(COLOR[level]))
+        if level == "idle":
+            c.set_line_width(2)
+            c.stroke()
+        else:
+            c.fill()
+            c.set_source_rgb(*rgb("#1b2229"))
+            c.set_line_width(2.8)
+            c.set_line_cap(cairo.LINE_CAP_ROUND)
+            c.set_line_join(cairo.LINE_JOIN_ROUND)
+            if level == "ok":
+                c.move_to(7.3, 12.2); c.line_to(10.8, 15.6); c.line_to(16.8, 8.6); c.stroke()
+            elif level == "bad":
+                c.move_to(12, 7); c.line_to(12, 12.6); c.stroke()
+                c.arc(12, 17, 1.7, 0, 2 * math.pi); c.fill()
+            else:
+                for x in (7.6, 12, 16.4):
+                    c.arc(x, 12, 1.55, 0, 2 * math.pi); c.fill()
+        return Gdk.pixbuf_get_from_surface(surf, 0, 0, size, size)
+
+    class Tray:
+        def __init__(self):
+            self.s = {"level": "idle", "title": "Checking…", "checks": [], "steps": [], "ssid": ""}
+            self.size, self.win, self.shown = 24, None, None
+            self.misses, self.alerted = 0, False
+            self.wake = threading.Event()
+            self.icon = Gtk.StatusIcon()
+            self.icon.set_title("vpn-wifi")
+            self.icon.connect("size-changed", self.resized)
+            self.icon.connect("activate", lambda *_: self.toggle())
+            self.icon.connect("popup-menu", self.menu)
+            self.draw()
+            threading.Thread(target=self.poll, daemon=True).start()
+
+        def resized(self, _icon, size):
+            self.size = max(16, size)
+            self.draw()
+            return True
+
+        def draw(self):
+            self.icon.set_from_pixbuf(shield(self.s["level"], self.size))
+            self.icon.set_tooltip_text(self.s["title"])
+
+        def poll(self):
+            while True:
+                try:
+                    s = status()
+                except Exception as e:
+                    s = {"level": "bad", "title": "Status check failed", "checks": [("Error", False, str(e))],
+                         "steps": [], "ssid": ""}
+                GLib.idle_add(self.update, s)
+                fast = self.win or s["level"] in ("busy", "bad")
+                self.wake.wait(3 if fast else 10)
+                self.wake.clear()
+
+        def update(self, s):
+            # one lost probe is normal on Wi-Fi: turn red only on the second in a row
+            if s["level"] == "bad" and self.s["level"] == "ok" and self.misses == 0:
+                self.misses = 1
+                self.wake.set()
+                return
+            self.misses = 0
+            if s["level"] == "bad" and not self.alerted:
+                self.alerted = True
+                self.notify(s["title"], "Click the shield icon for what to do.", "critical")
+            elif s["level"] == "ok" and self.alerted:
+                self.alerted = False
+                self.notify(s["title"], "", "normal")
+            elif s["level"] == "idle":
+                self.alerted = False
+            self.s = s
+            self.draw()
+            if self.win:
+                self.fill()
+
+        def notify(self, title, body, urgency):
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", "-a", "vpn-wifi", "-u", urgency, title, body],
+                                 stderr=subprocess.DEVNULL)
+
+        def act(self, what):
+            if what in ("up", "down"):
+                threading.Thread(target=self.nm_action, args=(what,), daemon=True).start()
+            else:
+                self.terminal({"portal": "portal", "sync": "term-sync", "resume": "term-resume", "log": "term-log"}[what])
+            self.wake.set()
+
+        def nm_action(self, what):
+            r = run("nmcli", "--wait", "10", "con", what, "uuid", UUID)
+            if r.returncode:
+                GLib.idle_add(self.notify, "NetworkManager refused", r.stderr.strip(), "critical")
+            self.wake.set()
+
+        def terminal(self, sub):
+            for t in (os.environ.get("TERMINAL"), "alacritty", "kitty", "foot", "st", "urxvt", "xterm"):
+                if t and shutil.which(t):
+                    subprocess.Popen([t, "-e", SELF, sub], start_new_session=True)
+                    return
+            self.notify("No terminal found", f"Run: vpn-wifi {sub}", "critical")
+
+        def menu(self, icon, button, when):
+            m = Gtk.Menu()
+            def item(label, cb, on=True):
+                i = Gtk.MenuItem(label=label)
+                i.set_sensitive(on)
+                i.connect("activate", lambda *_: cb())
+                m.append(i)
+            item(self.s["title"], lambda: None, False)
+            m.append(Gtk.SeparatorMenuItem())
+            item("Status and help", self.show)
+            item("Reconnect", lambda: self.act("up"))
+            item("Open Wi-Fi login page…", lambda: self.act("portal"))
+            item("Log", lambda: self.act("log"))
+            m.append(Gtk.SeparatorMenuItem())
+            item("Quit icon", Gtk.main_quit)
+            m.show_all()
+            self.m = m
+            m.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, when)
+
+        def toggle(self):
+            if self.win:
+                self.win.destroy()
+            else:
+                self.show()
+
+        def show(self):
+            if self.win:
+                self.win.present()
+                return
+            w = self.win = Gtk.Window(title="Wi-Fi VPN")
+            w.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+            w.set_resizable(False)          # fixed size: xmonad floats it without a rule
+            w.set_position(Gtk.WindowPosition.CENTER)
+            w.set_border_width(18)
+            w.connect("destroy", self.closed)
+            w.connect("key-press-event", lambda _w, e: e.keyval == Gdk.KEY_Escape and w.destroy())
+            self.shown = None
+            self.fill()
+            self.wake.set()
+
+        def closed(self, *_):
+            self.win = None
+
+        def fill(self):
+            key = json.dumps(self.s)
+            if key == self.shown:
+                return
+            self.shown = key
+            old = self.win.get_child()
+            if old:
+                self.win.remove(old)
+            s = self.s
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            head = Gtk.Box(spacing=12)
+            head.pack_start(Gtk.Image.new_from_pixbuf(shield(s["level"], 32)), False, False, 0)
+            t = Gtk.Label(xalign=0)
+            t.set_markup(f"<big><b>{GLib.markup_escape_text(s['title'])}</b></big>")
+            head.pack_start(t, True, True, 0)
+            box.pack_start(head, False, False, 0)
+
+            grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+            for r, (name, ok, text) in enumerate(s["checks"]):
+                mark = Gtk.Label(xalign=0.5)
+                col = {True: COLOR["ok"], False: COLOR["bad"], None: COLOR["idle"]}[ok]
+                mark.set_markup(f"<span foreground='{col}'><b>{MARK[ok]}</b></span>")
+                val = Gtk.Label(label=text, xalign=0, selectable=True, can_focus=False)
+                val.set_line_wrap(True)
+                val.set_max_width_chars(46)
+                for c, wdg in enumerate((mark, Gtk.Label(label=name, xalign=0), val)):
+                    grid.attach(wdg, c, r, 1, 1)
+            box.pack_start(grid, False, False, 0)
+
+            if s["steps"]:
+                box.pack_start(Gtk.Separator(), False, False, 0)
+                h = Gtk.Label(xalign=0)
+                h.set_markup("<b>What to do</b>")
+                box.pack_start(h, False, False, 0)
+                for n, (text, label, action) in enumerate(s["steps"], 1):
+                    row = Gtk.Box(spacing=12)
+                    l = Gtk.Label(label=f"{n}. {text}", xalign=0, selectable=True, can_focus=False)
+                    l.set_line_wrap(True)
+                    l.set_width_chars(42)
+                    l.set_max_width_chars(42)
+                    row.pack_start(l, True, True, 0)
+                    if label:
+                        b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+                        b.connect("clicked", lambda _b, a=action: self.act(a))
+                        row.pack_end(b, False, False, 0)
+                    box.pack_start(row, False, False, 0)
+
+            foot = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+            for label, cb in (("Copy report", self.copy), ("Log", lambda: self.act("log")),
+                              ("Close", lambda: self.win.destroy())):
+                b = Gtk.Button(label=label)
+                b.connect("clicked", lambda _b, f=cb: f())
+                foot.pack_start(b, False, False, 0)
+            box.pack_start(foot, False, False, 0)
+            self.win.add(box)
+            self.win.show_all()
+
+        def copy(self):
+            def work():
+                text = report() + "\n\nLog:\n" + "\n".join(read(f"{RUN}/log").splitlines()[-20:])
+                GLib.idle_add(lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(text, -1) and None)
+            threading.Thread(target=work, daemon=True).start()
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    keep = Tray()                                                    # noqa: F841
+    Gtk.main()
+
+
+def show_log():
+    print(read(f"{RUN}/log", "No events yet.").strip())
+
+
+def term_log():
+    show_log()
+    print("\n" + report())
+    input("\nPress Enter to close.")
+
+
+def user_vpn(what):
+    r = run("nmcli", "--wait", "10", "con", what, "uuid", UUID)
+    print((r.stdout + r.stderr).strip())
+    return r.returncode
+
+
+def clear():
+    need_root()
+    run("nft", "delete", "table", "inet", TABLE)
+
+
+def main():
+    cmds = {"info": info, "status": lambda: print(report()), "up": lambda: user_vpn("up"),
+            "down": lambda: user_vpn("down"), "portal": portal, "log": show_log, "tray": tray,
+            "sync": sync, "pause": pause, "resume": resume, "expire": expire, "settle": settle,
+            "dispatch": dispatch, "profile": profile, "clear": clear,
+            "term-sync": term_sync, "term-resume": term_resume, "term-log": term_log}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        sys.exit(__doc__.strip())
+    try:
+        sys.exit(cmds[sys.argv[1]](*sys.argv[2:]))
+    except RuntimeError as e:
+        log(f"{sys.argv[1]}: {e}")
+        sys.exit(f"vpn-wifi: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+main()

@@ -1,0 +1,2 @@
+# Ignored on purpose: install.sh force-adds these only once git-crypt is verified.
+secrets/*

@@ -1,0 +1,3 @@
+#!/bin/sh
+# NetworkManager dispatcher hook, also linked from pre-up.d. Args: interface, action.
+exec /usr/local/bin/vpn-wifi dispatch "$1" "$2"
